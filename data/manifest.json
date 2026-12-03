@@ -1,0 +1,20 @@
+{
+    "display_name": "Calamity OBS",
+    "id": "52e77193-e2eb-4f25-80cd-b2752482d620",
+    "version": "0.1.0",
+    "authors": [
+        "Calamity Gaming",
+        "Aitum",
+        "Exeldro"
+    ],
+    "name": "calamity-obs",
+    "description": "Plugin do OBS da Calamity Gaming: tela vertical.",
+    "long_description": "Plugin do OBS da Calamity Gaming, baseado no Aitum Vertical (GPL-2.0).",
+    "urls": {
+        "repository": "https://github.com/LxGunnar/calamity-obs",
+        "website": "https://github.com/LxGunnar/calamity-obs",
+        "support": "https://github.com/LxGunnar/calamity-obs/issues"
+    },
+    "has_banner": false,
+    "has_icon": false
+}
