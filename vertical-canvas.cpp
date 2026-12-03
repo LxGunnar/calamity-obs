@@ -28,6 +28,7 @@
 #include "multi-canvas-source.h"
 #include "name-dialog.hpp"
 #include "obs-websocket-api.h"
+#include "layers-dock.hpp"
 #include "scene-notes-dock.hpp"
 #include "scenes-dock.hpp"
 #include "sources-dock.hpp"
@@ -682,6 +683,9 @@ void obs_module_post_load(void)
 		const auto notes_window = static_cast<QMainWindow *>(obs_frontend_get_main_window());
 		auto notesDock = new SceneNotesDock(notes_window);
 		obs_frontend_add_dock_by_id("CalamitySceneNotesDock", "Calamity Nota da Cena", notesDock);
+		// Calamity: painel "Camadas" (gravação de várias camadas num arquivo só).
+		auto layersDock = new LayersDock(notes_window);
+		obs_frontend_add_dock_by_id("CalamityLayersDock", "Calamity Camadas", layersDock);
 	}
 
 	// Calamity: o OBS carrega os plugins em ordem alfabética, então o Aitum ainda não existia no obs_module_load.
