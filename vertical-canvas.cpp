@@ -654,6 +654,7 @@ bool obs_module_load(void)
 
 	obs_register_source(&audio_wrapper_source);
 	obs_register_source(&multi_canvas_source);
+	calamity_layers_register_sources();
 
 	auto ph = obs_get_proc_handler();
 	proc_handler_add(ph, "void calamity_vertical_get_video(in int width, in int height, out ptr video)", get_video, nullptr);
@@ -1632,7 +1633,7 @@ CanvasDock::CanvasDock(obs_data_t *settings, QWidget *parent)
 	hide();
 
 	transitionAudioWrapper =
-		obs_source_create_private("vertical_audio_wrapper_source", "vertical_audio_wrapper_source", nullptr);
+		obs_source_create_private("calamity_vertical_audio_wrapper_source", "vertical_audio_wrapper_source", nullptr);
 	obs_source_set_muted(transitionAudioWrapper, true);
 	auto aw = (struct audio_wrapper_info *)obs_obj_get_data(transitionAudioWrapper);
 	if (aw) {
