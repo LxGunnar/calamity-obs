@@ -6,8 +6,8 @@ Plugin do OBS Studio da Calamity Gaming. Ele acrescenta um painel da Calamity ao
 
 | Fase | Funcionalidade | Situação |
 | --- | --- | --- |
-| 1 | Tela vertical (9:16): ao vivo e gravação ao lado da tela normal | Em construção |
-| 2 | Nota da cena + contagem para o intervalo | Planejada |
+| 1 | Tela vertical (9:16): ao vivo e gravação ao lado da tela normal | Pronta |
+| 2 | Nota da cena + contagem para o intervalo | Em teste |
 | 3 | Gravação em várias camadas num arquivo só | Planejada |
 | 4 | Instalador de dois cliques para a equipe | Planejada |
 

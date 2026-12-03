@@ -28,6 +28,7 @@
 #include "multi-canvas-source.h"
 #include "name-dialog.hpp"
 #include "obs-websocket-api.h"
+#include "scene-notes-dock.hpp"
 #include "scenes-dock.hpp"
 #include "sources-dock.hpp"
 #include "transitions-dock.hpp"
@@ -676,6 +677,13 @@ bool obs_module_load(void)
 
 void obs_module_post_load(void)
 {
+	// Calamity: painel "Nota da Cena" (não depende da tela vertical).
+	{
+		const auto notes_window = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+		auto notesDock = new SceneNotesDock(notes_window);
+		obs_frontend_add_dock_by_id("CalamitySceneNotesDock", "Calamity Nota da Cena", notesDock);
+	}
+
 	// Calamity: o OBS carrega os plugins em ordem alfabética, então o Aitum ainda não existia no obs_module_load.
 	// Aqui todos já foram carregados; se o Aitum estiver junto, não cria a tela da Calamity e avisa.
 	const char *conflict = obs_get_module("vertical-canvas")       ? "Aitum Vertical"
