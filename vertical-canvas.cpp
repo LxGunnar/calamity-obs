@@ -676,6 +676,25 @@ bool obs_module_load(void)
 
 void obs_module_post_load(void)
 {
+	// Calamity: o OBS carrega os plugins em ordem alfabética, então o Aitum ainda não existia no obs_module_load.
+	// Aqui todos já foram carregados; se o Aitum estiver junto, não cria a tela da Calamity e avisa.
+	const char *conflict = obs_get_module("vertical-canvas")       ? "Aitum Vertical"
+			       : obs_get_module("aitum-stream-suite") ? "Aitum Stream Suite"
+								      : nullptr;
+	if (conflict) {
+		blog(LOG_ERROR, "[Calamity OBS] %s detectado: desinstale-o para usar o Calamity OBS.", conflict);
+		const auto window = static_cast<QMainWindow *>(obs_frontend_get_main_window());
+		const QString name = QString::fromUtf8(conflict);
+		QTimer::singleShot(2000, window, [window, name] {
+			QMessageBox::warning(window, QString::fromUtf8("Calamity OBS"),
+					     QString::fromUtf8("O %1 está instalado. Ele cria a mesma tela vertical que o Calamity OBS, "
+							       "então o painel da Calamity ficou desligado.\n\n"
+							       "Desinstale o %1 e abra o OBS de novo.")
+						     .arg(name));
+		});
+		return;
+	}
+
 	const auto path = obs_module_config_path("config.json");
 	obs_data_t *config = obs_data_create_from_json_file_safe(path, "bak");
 	bfree(path);
