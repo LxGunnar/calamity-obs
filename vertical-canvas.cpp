@@ -29,6 +29,7 @@
 #include "name-dialog.hpp"
 #include "obs-websocket-api.h"
 #include "layers-dock.hpp"
+#include "scene-clipboard.hpp"
 #include "scene-notes-dock.hpp"
 #include "scenes-dock.hpp"
 #include "sources-dock.hpp"
@@ -676,6 +677,28 @@ bool obs_module_load(void)
 	return true;
 }
 
+// Calamity: usados pelo copiar e colar cena (scene-clipboard.cpp).
+bool calamity_vertical_size(uint32_t *width, uint32_t *height)
+{
+	if (canvas_docks.empty()) {
+		return false;
+	}
+	auto dock = canvas_docks.front();
+	*width = dock->GetCanvasWidth();
+	*height = dock->GetCanvasHeight();
+	return *width > 0 && *height > 0;
+}
+
+void calamity_vertical_after_paste(const char *scene_name)
+{
+	if (canvas_docks.empty()) {
+		return;
+	}
+	auto dock = canvas_docks.front();
+	dock->LoadScenes();
+	QMetaObject::invokeMethod(dock, "SwitchScene", Q_ARG(QString, QString::fromUtf8(scene_name)), Q_ARG(bool, true));
+}
+
 void obs_module_post_load(void)
 {
 	// Calamity: painel "Nota da Cena" (não depende da tela vertical).
@@ -686,6 +709,8 @@ void obs_module_post_load(void)
 		// Calamity: painel "Camadas" (gravação de várias camadas num arquivo só).
 		auto layersDock = new LayersDock(notes_window);
 		obs_frontend_add_dock_by_id("CalamityLayersDock", "Calamity Camadas", layersDock);
+		// Calamity: copiar e colar cena (menu Ferramentas).
+		calamity_scene_clipboard_init();
 	}
 
 	// Calamity: o OBS carrega os plugins em ordem alfabética, então o Aitum ainda não existia no obs_module_load.
