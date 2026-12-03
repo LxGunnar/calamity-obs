@@ -1,14 +1,14 @@
 {
     "display_name": "Calamity OBS",
     "id": "52e77193-e2eb-4f25-80cd-b2752482d620",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "authors": [
         "Calamity Gaming",
         "Aitum",
         "Exeldro"
     ],
     "name": "calamity-obs",
-    "description": "Plugin do OBS da Calamity Gaming: tela vertical e nota da cena.",
+    "description": "Plugin do OBS da Calamity Gaming: tela vertical, nota da cena e gravação em camadas.",
     "long_description": "Plugin do OBS da Calamity Gaming, baseado no Aitum Vertical (GPL-2.0).",
     "urls": {
         "repository": "https://github.com/LxGunnar/calamity-obs",
