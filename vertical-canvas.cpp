@@ -29,6 +29,7 @@
 #include "name-dialog.hpp"
 #include "obs-websocket-api.h"
 #include "layers-dock.hpp"
+#include "preflight-dock.hpp"
 #include "scene-clipboard.hpp"
 #include "scene-notes-dock.hpp"
 #include "scenes-dock.hpp"
@@ -709,6 +710,9 @@ void obs_module_post_load(void)
 		// Calamity: painel "Camadas" (gravação de várias camadas num arquivo só).
 		auto layersDock = new LayersDock(notes_window);
 		obs_frontend_add_dock_by_id("CalamityLayersDock", "Calamity Camadas", layersDock);
+		// Calamity: painel "Conferência" (confere som e imagem antes de ir ao ar; só olha).
+		auto preflightDock = new PreflightDock(notes_window);
+		obs_frontend_add_dock_by_id("CalamityPreflightDock", "Calamity Conferência", preflightDock);
 		// Calamity: copiar e colar cena (menu Ferramentas).
 		calamity_scene_clipboard_init();
 	}

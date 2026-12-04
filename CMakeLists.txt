@@ -73,6 +73,7 @@ target_sources(${PROJECT_NAME} PRIVATE
 	scene-notes-dock.cpp
 	layers-dock.cpp
 	scene-clipboard.cpp
+	preflight-dock.cpp
 	audio-wrapper-source.c
 	file-updater.c
 	multi-canvas-source.c
@@ -91,6 +92,7 @@ target_sources(${PROJECT_NAME} PRIVATE
 	scene-notes-dock.hpp
 	layers-dock.hpp
 	scene-clipboard.hpp
+	preflight-dock.hpp
 	audio-wrapper-source.h
 	obs-websocket-api.h
 	file-updater.h
