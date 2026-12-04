@@ -13,6 +13,8 @@
 #include <util/util_uint64.h>
 
 #include <algorithm>
+#include <cmath>
+#include <string>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -52,6 +54,17 @@ struct LayerAudioCapture {
 		std::vector<float> data; // channels * AUDIO_OUTPUT_FRAMES
 	};
 	std::vector<Pending> pending;
+
+	// Diagnóstico: o que aconteceu com o som de cada cena (vai para o log do OBS a cada ~5 s).
+	struct Stats {
+		uint64_t calls = 0, noMix0 = 0, noScene = 0, pending = 0, tsZero = 0, captured = 0;
+		uint64_t used = 0, early = 0, late = 0;
+		int64_t lastDeltaUs = 0;
+		float peak = 0.0f;
+	};
+	std::vector<Stats> stats;
+	std::vector<std::string> names;
+	uint64_t ticks = 0;
 
 	// Um bloco por tique, com o som de todas as cenas, já com o horário certo.
 	struct Chunk {
@@ -95,15 +108,40 @@ static bool audio_tap_render(void *data, uint64_t *ts_out, struct obs_source_aud
 {
 	UNUSED_PARAMETER(ts_out);
 	auto tap = static_cast<AudioTapData *>(data);
-	if (!tap->capture || !tap->scene || (mixers & 1) == 0) {
+	if (!tap->capture || !tap->scene) {
+		return false;
+	}
+	{
+		std::lock_guard<std::mutex> lock(tap->capture->mutex);
+		if (tap->index < tap->capture->stats.size()) {
+			auto &st = tap->capture->stats[tap->index];
+			st.calls++;
+			if ((mixers & 1) == 0)
+				st.noMix0++;
+		}
+	}
+	if ((mixers & 1) == 0) {
 		return false;
 	}
 	obs_source_t *scene = obs_weak_source_get_source(tap->scene);
 	if (!scene) {
+		std::lock_guard<std::mutex> lock(tap->capture->mutex);
+		if (tap->index < tap->capture->stats.size())
+			tap->capture->stats[tap->index].noScene++;
 		return false;
 	}
 	const uint64_t ts = obs_source_get_audio_timestamp(scene);
-	if (ts && !obs_source_audio_pending(scene)) {
+	const bool scenePending = obs_source_audio_pending(scene);
+	if (!ts || scenePending) {
+		std::lock_guard<std::mutex> lock(tap->capture->mutex);
+		if (tap->index < tap->capture->stats.size()) {
+			if (scenePending)
+				tap->capture->stats[tap->index].pending++;
+			else
+				tap->capture->stats[tap->index].tsZero++;
+		}
+	}
+	if (ts && !scenePending) {
 		struct obs_source_audio_mix mix = {};
 		obs_source_get_audio_mix(scene, &mix);
 		auto &cap = *tap->capture;
@@ -119,6 +157,8 @@ static bool audio_tap_render(void *data, uint64_t *ts_out, struct obs_source_aud
 			}
 			p.ts = ts;
 			p.has = true;
+			if (tap->index < cap.stats.size())
+				cap.stats[tap->index].captured++;
 		}
 	}
 	obs_source_release(scene);
@@ -167,17 +207,27 @@ static void main_audio_tick(void *param, size_t, struct audio_data *data)
 	chunk.data.assign(cap->layers * cap->channels * AUDIO_OUTPUT_FRAMES, 0.0f);
 	for (size_t i = 0; i < cap->layers; i++) {
 		auto &p = cap->pending[i];
+		auto &st = cap->stats[i];
 		if (!p.has) {
 			continue;
 		}
 		p.has = false;
+		st.lastDeltaUs = ((int64_t)p.ts - (int64_t)tick) / 1000;
 		if (p.ts < tick) {
+			st.early++;
 			continue;
 		}
 		// Mesma regra da mesa do OBS: se a cena começa um pouco depois do tique, desloca.
 		const size_t start = (size_t)util_mul_div64(p.ts - tick, cap->sampleRate, 1000000000ULL);
 		if (start >= AUDIO_OUTPUT_FRAMES) {
+			st.late++;
 			continue;
+		}
+		st.used++;
+		for (size_t k = 0; k < cap->channels * AUDIO_OUTPUT_FRAMES; k++) {
+			const float v = std::fabs(p.data[k]);
+			if (v > st.peak)
+				st.peak = v;
 		}
 		for (size_t c = 0; c < cap->channels; c++) {
 			float *dst = chunk.data.data() + (i * cap->channels + c) * AUDIO_OUTPUT_FRAMES + start;
@@ -186,6 +236,22 @@ static void main_audio_tick(void *param, size_t, struct audio_data *data)
 		}
 	}
 	cap->queue.push_back(std::move(chunk));
+
+	if (++cap->ticks % 250 == 0) {
+		for (size_t i = 0; i < cap->layers; i++) {
+			auto &st = cap->stats[i];
+			blog(LOG_INFO,
+			     "[Calamity OBS] som da cena '%s': chamadas=%llu sem_mix1=%llu sem_cena=%llu pendente=%llu "
+			     "sem_horario=%llu capturado=%llu usado=%llu adiantado=%llu atrasado=%llu "
+			     "ultima_diferenca=%lldus pico=%.4f fila=%zu",
+			     i < cap->names.size() ? cap->names[i].c_str() : "?", (unsigned long long)st.calls,
+			     (unsigned long long)st.noMix0, (unsigned long long)st.noScene, (unsigned long long)st.pending,
+			     (unsigned long long)st.tsZero, (unsigned long long)st.captured, (unsigned long long)st.used,
+			     (unsigned long long)st.early, (unsigned long long)st.late, (long long)st.lastDeltaUs,
+			     st.peak, cap->queue.size());
+			st = LayerAudioCapture::Stats();
+		}
+	}
 	// Segurança: se a nossa mesa parar de puxar, não deixa a fila crescer sem fim (~5 s).
 	while (cap->queue.size() > 250) {
 		cap->queue.pop_front();
@@ -757,6 +823,10 @@ bool LayersDock::StartSceneAudio(const std::vector<obs_source_t *> &scenes)
 	cap->sampleRate = oai.samples_per_sec;
 	cap->layers = scenes.size();
 	cap->pending.resize(scenes.size());
+	cap->stats.resize(scenes.size());
+	for (auto scene : scenes) {
+		cap->names.push_back(obs_source_get_name(scene) ? obs_source_get_name(scene) : "");
+	}
 	for (auto &p : cap->pending) {
 		p.data.assign(cap->channels * AUDIO_OUTPUT_FRAMES, 0.0f);
 	}
@@ -780,6 +850,8 @@ bool LayersDock::StartSceneAudio(const std::vector<obs_source_t *> &scenes)
 		obs_source_t *tap = obs_source_create_private(AUDIO_TAP_ID, "Calamity Camadas (som da cena)", nullptr);
 		auto data = tap ? static_cast<AudioTapData *>(obs_obj_get_data(tap)) : nullptr;
 		if (!data) {
+			blog(LOG_WARNING, "[Calamity OBS] não foi possível criar o escutador da cena '%s'",
+			     obs_source_get_name(scenes[i]));
 			obs_source_release(tap);
 			continue;
 		}
@@ -802,6 +874,8 @@ bool LayersDock::StartSceneAudio(const std::vector<obs_source_t *> &scenes)
 			continue;
 		}
 		obs_set_output_source(channel, tap);
+		blog(LOG_INFO, "[Calamity OBS] escutador da cena '%s' na entrada %u (ativo=%d)", obs_source_get_name(scenes[i]),
+		     channel, obs_source_active(tap) ? 1 : 0);
 		audioTaps.push_back(tap);
 		audioTapChannels.push_back(channel);
 	}
