@@ -655,7 +655,6 @@ bool obs_module_load(void)
 
 	obs_register_source(&audio_wrapper_source);
 	obs_register_source(&multi_canvas_source);
-	calamity_layers_register_sources();
 
 	auto ph = obs_get_proc_handler();
 	proc_handler_add(ph, "void calamity_vertical_get_video(in int width, in int height, out ptr video)", get_video, nullptr);

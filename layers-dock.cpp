@@ -30,41 +30,26 @@ static const int LAYER_BITRATE_KBPS = 15000;
 
 // O arquivo aceita 6 faixas de som: a 1 é o som do ar, sobram 5 para as cenas.
 static const int MAX_SCENE_AUDIO = 5;
-static const char *AUDIO_TAP_ID = "calamity_layer_audio_tap";
 
 // ---------------------------------------------------------------------------
 // Som próprio de cada cena
 //
-// O OBS só escuta o que está no ar. Para ouvir uma cena que não está no ar, cada cena
-// ganha um "escutador" invisível plugado numa entrada livre da mesa de som do OBS
-// (o mesmo truque que a tela vertical usa). O escutador faz o OBS calcular o som daquela
-// cena, copia esse som e devolve silêncio para a mesa: nada vai para a transmissão.
-// A cópia segue numa fila até uma "mesa de som" só nossa, de onde sai uma faixa por cena.
+// O OBS calcula o som de TODAS as fontes de áudio a cada "tique" (~21 ms), mesmo das que não
+// estão no ar. No fim de cada tique, o plugin passa pelas fontes de som de cada cena marcada
+// (microfone, jogo, vídeo...), lê o som que o OBS acabou de calcular para cada uma e soma
+// numa faixa só daquela cena. Nada é plugado na mesa de som do OBS: a transmissão não muda.
+//
+// Por que não ler o som "já misturado" da cena: desde o OBS 32, quando a mesma fonte aparece
+// em dois lugares, a cena deixa de misturá-la (para não dobrar o som). Ler fonte por fonte
+// evita esse corte.
 
 struct LayerAudioCapture {
 	std::mutex mutex;
 	size_t channels = 2;
 	uint32_t sampleRate = 48000;
 	size_t layers = 0;
-
-	// Som da cena no tique atual (escrito pelo escutador, lido no fim do tique).
-	struct Pending {
-		uint64_t ts = 0;
-		bool has = false;
-		std::vector<float> data; // channels * AUDIO_OUTPUT_FRAMES
-	};
-	std::vector<Pending> pending;
-
-	// Diagnóstico: o que aconteceu com o som de cada cena (vai para o log do OBS a cada ~5 s).
-	struct Stats {
-		uint64_t calls = 0, noMix0 = 0, noScene = 0, pending = 0, tsZero = 0, captured = 0;
-		uint64_t used = 0, early = 0, late = 0;
-		int64_t lastDeltaUs = 0;
-		float peak = 0.0f;
-	};
-	std::vector<Stats> stats;
+	std::vector<obs_weak_source_t *> scenes;
 	std::vector<std::string> names;
-	uint64_t ticks = 0;
 
 	// Um bloco por tique, com o som de todas as cenas, já com o horário certo.
 	struct Chunk {
@@ -75,190 +60,126 @@ struct LayerAudioCapture {
 
 	audio_t *audio = nullptr;
 	bool mainConnected = false;
+	uint32_t extraMixesConnected = 0;
+
+	// Diagnóstico para o log do OBS.
+	struct Stats {
+		uint64_t sources = 0, mixed = 0, skipped = 0;
+		float peak = 0.0f;
+	};
+	std::vector<Stats> stats;
+	uint64_t ticks = 0;
 };
 
-struct AudioTapData {
-	obs_source_t *self = nullptr;
-	obs_weak_source_t *scene = nullptr;
-	std::shared_ptr<LayerAudioCapture> capture;
-	size_t index = 0;
-};
-
-static const char *audio_tap_get_name(void *)
+static void collect_audio_source(obs_source_t *, obs_source_t *child, void *param)
 {
-	return "Calamity Camadas (som da cena)";
-}
-
-static void *audio_tap_create(obs_data_t *, obs_source_t *source)
-{
-	auto tap = new AudioTapData();
-	tap->self = source;
-	return tap;
-}
-
-static void audio_tap_destroy(void *data)
-{
-	auto tap = static_cast<AudioTapData *>(data);
-	obs_weak_source_release(tap->scene);
-	delete tap;
-}
-
-static bool audio_tap_render(void *data, uint64_t *ts_out, struct obs_source_audio_mix *, uint32_t mixers, size_t channels,
-			     size_t)
-{
-	UNUSED_PARAMETER(ts_out);
-	auto tap = static_cast<AudioTapData *>(data);
-	if (!tap->capture || !tap->scene) {
-		return false;
-	}
-	{
-		std::lock_guard<std::mutex> lock(tap->capture->mutex);
-		if (tap->index < tap->capture->stats.size()) {
-			auto &st = tap->capture->stats[tap->index];
-			st.calls++;
-			if ((mixers & 1) == 0)
-				st.noMix0++;
-		}
-	}
-	if ((mixers & 1) == 0) {
-		return false;
-	}
-	obs_source_t *scene = obs_weak_source_get_source(tap->scene);
-	if (!scene) {
-		std::lock_guard<std::mutex> lock(tap->capture->mutex);
-		if (tap->index < tap->capture->stats.size())
-			tap->capture->stats[tap->index].noScene++;
-		return false;
-	}
-	const uint64_t ts = obs_source_get_audio_timestamp(scene);
-	const bool scenePending = obs_source_audio_pending(scene);
-	if (!ts || scenePending) {
-		std::lock_guard<std::mutex> lock(tap->capture->mutex);
-		if (tap->index < tap->capture->stats.size()) {
-			if (scenePending)
-				tap->capture->stats[tap->index].pending++;
-			else
-				tap->capture->stats[tap->index].tsZero++;
-		}
-	}
-	if (ts && !scenePending) {
-		struct obs_source_audio_mix mix = {};
-		obs_source_get_audio_mix(scene, &mix);
-		auto &cap = *tap->capture;
-		std::lock_guard<std::mutex> lock(cap.mutex);
-		if (tap->index < cap.pending.size()) {
-			auto &p = cap.pending[tap->index];
-			const size_t ch = std::min(channels, cap.channels);
-			for (size_t c = 0; c < ch; c++) {
-				if (mix.output[0].data[c]) {
-					memcpy(p.data.data() + c * AUDIO_OUTPUT_FRAMES, mix.output[0].data[c],
-					       sizeof(float) * AUDIO_OUTPUT_FRAMES);
-				}
-			}
-			p.ts = ts;
-			p.has = true;
-			if (tap->index < cap.stats.size())
-				cap.stats[tap->index].captured++;
-		}
-	}
-	obs_source_release(scene);
-	// Sempre "sem som" para a mesa do OBS: a cena não vaza para a transmissão.
-	return false;
-}
-
-static void audio_tap_enum_sources(void *data, obs_source_enum_proc_t enum_callback, void *param)
-{
-	auto tap = static_cast<AudioTapData *>(data);
-	if (!tap->scene) {
+	auto list = static_cast<std::vector<obs_source_t *> *>(param);
+	if (obs_source_get_type(child) != OBS_SOURCE_TYPE_INPUT)
 		return;
-	}
-	obs_source_t *scene = obs_weak_source_get_source(tap->scene);
-	if (!scene) {
+	if ((obs_source_get_output_flags(child) & OBS_SOURCE_AUDIO) == 0)
 		return;
-	}
-	enum_callback(tap->self, scene, param);
-	obs_source_release(scene);
+	if (std::find(list->begin(), list->end(), child) != list->end())
+		return; // a mesma fonte em dois lugares da cena entra uma vez só
+	obs_source_t *ref = obs_source_get_ref(child);
+	if (ref)
+		list->push_back(ref);
 }
 
-void calamity_layers_register_sources()
+// Qual cálculo do OBS usar para a fonte: a faixa 1 se ela estiver marcada nela; senão a
+// primeira faixa marcada (ex.: um jogo que só vai na faixa 2). -1 = fonte sem faixa nenhuma.
+static int pick_mix(obs_source_t *source)
 {
-	struct obs_source_info info = {};
-	info.id = AUDIO_TAP_ID;
-	info.type = OBS_SOURCE_TYPE_SCENE;
-	info.output_flags = OBS_SOURCE_COMPOSITE | OBS_SOURCE_CAP_DISABLED;
-	info.get_name = audio_tap_get_name;
-	info.create = audio_tap_create;
-	info.destroy = audio_tap_destroy;
-	info.audio_render = audio_tap_render;
-	info.enum_active_sources = audio_tap_enum_sources;
-	info.enum_all_sources = audio_tap_enum_sources;
-	obs_register_source(&info);
+	const uint32_t mixers = obs_source_get_audio_mixers(source);
+	for (int mix = 0; mix < MAX_AUDIO_MIXES; mix++) {
+		if (mixers & (1u << mix))
+			return mix;
+	}
+	return -1;
 }
 
-// Fim de cada tique da mesa do OBS: junta o som de cada cena com o horário do tique.
+// Fim de cada tique da mesa do OBS: monta o som de cada cena com o horário do tique.
 static void main_audio_tick(void *param, size_t, struct audio_data *data)
 {
 	auto cap = static_cast<LayerAudioCapture *>(param);
 	const uint64_t tick = data->timestamp;
-	std::lock_guard<std::mutex> lock(cap->mutex);
+	const uint64_t tickEnd = tick + util_mul_div64(AUDIO_OUTPUT_FRAMES, 1000000000ULL, cap->sampleRate);
 
 	LayerAudioCapture::Chunk chunk;
 	chunk.ts = tick;
 	chunk.data.assign(cap->layers * cap->channels * AUDIO_OUTPUT_FRAMES, 0.0f);
+
+	std::lock_guard<std::mutex> lock(cap->mutex);
 	for (size_t i = 0; i < cap->layers; i++) {
-		auto &p = cap->pending[i];
 		auto &st = cap->stats[i];
-		if (!p.has) {
+		obs_source_t *scene = obs_weak_source_get_source(cap->scenes[i]);
+		if (!scene)
 			continue;
+
+		std::vector<obs_source_t *> sources;
+		obs_source_enum_active_tree(scene, collect_audio_source, &sources);
+		obs_source_release(scene);
+		st.sources = sources.size();
+
+		float *layer = chunk.data.data() + i * cap->channels * AUDIO_OUTPUT_FRAMES;
+		for (obs_source_t *src : sources) {
+			const uint64_t ts = obs_source_get_audio_timestamp(src);
+			const int mix = pick_mix(src);
+			if (mix < 0 || obs_source_removed(src) || obs_source_audio_pending(src) || !ts || ts < tick ||
+			    ts >= tickEnd) {
+				st.skipped++;
+				obs_source_release(src);
+				continue;
+			}
+			// Mesma regra da mesa do OBS: se a fonte começa um pouco depois do tique, desloca.
+			const size_t start = (size_t)util_mul_div64(ts - tick, cap->sampleRate, 1000000000ULL);
+			if (start >= AUDIO_OUTPUT_FRAMES) {
+				st.skipped++;
+				obs_source_release(src);
+				continue;
+			}
+			struct obs_source_audio_mix m = {};
+			obs_source_get_audio_mix(src, &m);
+			for (size_t c = 0; c < cap->channels; c++) {
+				const float *in = m.output[mix].data[c];
+				if (!in)
+					continue;
+				float *out = layer + c * AUDIO_OUTPUT_FRAMES + start;
+				for (size_t f = 0; f < AUDIO_OUTPUT_FRAMES - start; f++) {
+					out[f] += in[f];
+				}
+			}
+			st.mixed++;
+			obs_source_release(src);
 		}
-		p.has = false;
-		st.lastDeltaUs = ((int64_t)p.ts - (int64_t)tick) / 1000;
-		if (p.ts < tick) {
-			st.early++;
-			continue;
-		}
-		// Mesma regra da mesa do OBS: se a cena começa um pouco depois do tique, desloca.
-		const size_t start = (size_t)util_mul_div64(p.ts - tick, cap->sampleRate, 1000000000ULL);
-		if (start >= AUDIO_OUTPUT_FRAMES) {
-			st.late++;
-			continue;
-		}
-		st.used++;
 		for (size_t k = 0; k < cap->channels * AUDIO_OUTPUT_FRAMES; k++) {
-			const float v = std::fabs(p.data[k]);
+			const float v = std::fabs(layer[k]);
 			if (v > st.peak)
 				st.peak = v;
 		}
-		for (size_t c = 0; c < cap->channels; c++) {
-			float *dst = chunk.data.data() + (i * cap->channels + c) * AUDIO_OUTPUT_FRAMES + start;
-			const float *src = p.data.data() + c * AUDIO_OUTPUT_FRAMES;
-			memcpy(dst, src, sizeof(float) * (AUDIO_OUTPUT_FRAMES - start));
-		}
 	}
-	cap->queue.push_back(std::move(chunk));
 
-	if (++cap->ticks % 250 == 0) {
-		for (size_t i = 0; i < cap->layers; i++) {
-			auto &st = cap->stats[i];
-			blog(LOG_INFO,
-			     "[Calamity OBS] som da cena '%s': chamadas=%llu sem_mix1=%llu sem_cena=%llu pendente=%llu "
-			     "sem_horario=%llu capturado=%llu usado=%llu adiantado=%llu atrasado=%llu "
-			     "ultima_diferenca=%lldus pico=%.4f fila=%zu",
-			     i < cap->names.size() ? cap->names[i].c_str() : "?", (unsigned long long)st.calls,
-			     (unsigned long long)st.noMix0, (unsigned long long)st.noScene, (unsigned long long)st.pending,
-			     (unsigned long long)st.tsZero, (unsigned long long)st.captured, (unsigned long long)st.used,
-			     (unsigned long long)st.early, (unsigned long long)st.late, (long long)st.lastDeltaUs,
-			     st.peak, cap->queue.size());
-			st = LayerAudioCapture::Stats();
-		}
-	}
+	cap->queue.push_back(std::move(chunk));
 	// Segurança: se a nossa mesa parar de puxar, não deixa a fila crescer sem fim (~5 s).
 	while (cap->queue.size() > 250) {
 		cap->queue.pop_front();
 	}
+
+	// Log: um resumo aos ~5 s e depois a cada ~1 min.
+	cap->ticks++;
+	if (cap->ticks == 250 || cap->ticks % 2800 == 0) {
+		for (size_t i = 0; i < cap->layers; i++) {
+			auto &st = cap->stats[i];
+			blog(LOG_INFO, "[Calamity OBS] som da cena '%s': fontes=%llu misturadas=%llu puladas=%llu pico=%.4f",
+			     cap->names[i].c_str(), (unsigned long long)st.sources, (unsigned long long)st.mixed,
+			     (unsigned long long)st.skipped, st.peak);
+			st = LayerAudioCapture::Stats();
+		}
+	}
 }
 
-// A nossa mesa de som pede um bloco: cada cena sai numa "mix" própria (0 a 4).
+// Só mantém as faixas 2 a 6 do OBS calculadas durante a gravação (para fontes fora da faixa 1).
+static void main_audio_noop(void *, size_t, struct audio_data *) {}
+
 static bool layers_audio_input(void *param, uint64_t, uint64_t, uint64_t *new_ts, uint32_t, struct audio_output_data *mixes)
 {
 	auto cap = static_cast<LayerAudioCapture *>(param);
@@ -822,13 +743,10 @@ bool LayersDock::StartSceneAudio(const std::vector<obs_source_t *> &scenes)
 	cap->channels = get_audio_channels(oai.speakers);
 	cap->sampleRate = oai.samples_per_sec;
 	cap->layers = scenes.size();
-	cap->pending.resize(scenes.size());
 	cap->stats.resize(scenes.size());
 	for (auto scene : scenes) {
+		cap->scenes.push_back(obs_source_get_weak_source(scene));
 		cap->names.push_back(obs_source_get_name(scene) ? obs_source_get_name(scene) : "");
-	}
-	for (auto &p : cap->pending) {
-		p.data.assign(cap->channels * AUDIO_OUTPUT_FRAMES, 0.0f);
 	}
 
 	struct audio_output_info aoi = {};
@@ -840,47 +758,25 @@ bool LayersDock::StartSceneAudio(const std::vector<obs_source_t *> &scenes)
 	aoi.input_param = cap.get();
 	if (audio_output_open(&cap->audio, &aoi) != AUDIO_OUTPUT_SUCCESS) {
 		blog(LOG_WARNING, "[Calamity OBS] não foi possível abrir a mesa de som das camadas");
+		for (auto w : cap->scenes)
+			obs_weak_source_release(w);
 		return false;
 	}
 	audioCapture = cap;
 
-	// Um escutador por cena, cada um numa entrada livre da mesa do OBS (de cima para baixo,
-	// como a tela vertical faz; as primeiras entradas são do OBS).
-	for (size_t i = 0; i < scenes.size(); i++) {
-		obs_source_t *tap = obs_source_create_private(AUDIO_TAP_ID, "Calamity Camadas (som da cena)", nullptr);
-		auto data = tap ? static_cast<AudioTapData *>(obs_obj_get_data(tap)) : nullptr;
-		if (!data) {
-			blog(LOG_WARNING, "[Calamity OBS] não foi possível criar o escutador da cena '%s'",
-			     obs_source_get_name(scenes[i]));
-			obs_source_release(tap);
-			continue;
-		}
-		data->scene = obs_source_get_weak_source(scenes[i]);
-		data->capture = cap;
-		data->index = i;
-
-		uint32_t channel = 0;
-		for (uint32_t ch = MAX_CHANNELS - 1; ch > 7; ch--) {
-			obs_source_t *s = obs_get_output_source(ch);
-			if (!s) {
-				channel = ch;
-				break;
-			}
-			obs_source_release(s);
-		}
-		if (!channel) {
-			blog(LOG_WARNING, "[Calamity OBS] sem entrada livre na mesa do OBS para o som da cena");
-			obs_source_release(tap);
-			continue;
-		}
-		obs_set_output_source(channel, tap);
-		blog(LOG_INFO, "[Calamity OBS] escutador da cena '%s' na entrada %u (ativo=%d)", obs_source_get_name(scenes[i]),
-		     channel, obs_source_active(tap) ? 1 : 0);
-		audioTaps.push_back(tap);
-		audioTapChannels.push_back(channel);
+	// Liga as cenas (como se estivessem no ar) para as fontes delas produzirem som:
+	// vídeos tocam, captura de jogo engata. Não coloca nada na mesa de som do OBS.
+	for (auto scene : scenes) {
+		obs_source_inc_active(scene);
+		audioActiveScenes.push_back(obs_source_get_ref(scene));
 	}
 
-	cap->mainConnected = audio_output_connect(obs_get_audio(), 0, nullptr, main_audio_tick, cap.get());
+	audio_t *main = obs_get_audio();
+	for (size_t mix = 1; mix < MAX_AUDIO_MIXES; mix++) {
+		if (audio_output_connect(main, mix, nullptr, main_audio_noop, cap.get()))
+			cap->extraMixesConnected |= (1u << mix);
+	}
+	cap->mainConnected = audio_output_connect(main, 0, nullptr, main_audio_tick, cap.get());
 	if (!cap->mainConnected) {
 		blog(LOG_WARNING, "[Calamity OBS] não foi possível ligar o som das cenas à mesa do OBS");
 		StopSceneAudio();
@@ -891,27 +787,30 @@ bool LayersDock::StartSceneAudio(const std::vector<obs_source_t *> &scenes)
 
 void LayersDock::StopSceneAudio()
 {
-	// Ordem: tira os escutadores da mesa, desliga do tique do OBS e só então fecha a nossa mesa.
-	for (size_t i = 0; i < audioTaps.size(); i++) {
-		obs_source_t *s = obs_get_output_source(audioTapChannels[i]);
-		if (s == audioTaps[i]) {
-			obs_set_output_source(audioTapChannels[i], nullptr);
-		}
-		obs_source_release(s);
-		obs_source_release(audioTaps[i]);
-	}
-	audioTaps.clear();
-	audioTapChannels.clear();
-
+	// Ordem: desliga do tique do OBS e só então fecha a nossa mesa.
 	if (audioCapture) {
+		audio_t *main = obs_get_audio();
 		if (audioCapture->mainConnected) {
-			audio_output_disconnect(obs_get_audio(), 0, main_audio_tick, audioCapture.get());
+			audio_output_disconnect(main, 0, main_audio_tick, audioCapture.get());
 			audioCapture->mainConnected = false;
 		}
+		for (size_t mix = 1; mix < MAX_AUDIO_MIXES; mix++) {
+			if (audioCapture->extraMixesConnected & (1u << mix))
+				audio_output_disconnect(main, mix, main_audio_noop, audioCapture.get());
+		}
+		audioCapture->extraMixesConnected = 0;
 		if (audioCapture->audio) {
 			audio_output_close(audioCapture->audio);
 			audioCapture->audio = nullptr;
 		}
+		for (auto w : audioCapture->scenes)
+			obs_weak_source_release(w);
+		audioCapture->scenes.clear();
 		audioCapture.reset();
 	}
+	for (auto scene : audioActiveScenes) {
+		obs_source_dec_active(scene);
+		obs_source_release(scene);
+	}
+	audioActiveScenes.clear();
 }

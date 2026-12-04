@@ -25,9 +25,6 @@
 
 struct LayerAudioCapture;
 
-// Registra a fonte invisível que "escuta" cada cena (chamada no carregamento do plugin).
-void calamity_layers_register_sources();
-
 class LayersDock : public QFrame {
 	Q_OBJECT
 public:
@@ -70,7 +67,6 @@ private:
 
 	// Som próprio das cenas (faixas 2 a 6).
 	std::shared_ptr<LayerAudioCapture> audioCapture;
-	std::vector<obs_source_t *> audioTaps;
-	std::vector<uint32_t> audioTapChannels;
+	std::vector<obs_source_t *> audioActiveScenes;
 	QStringList audioTrackNames;
 };
