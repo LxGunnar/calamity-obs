@@ -72,6 +72,7 @@ target_sources(${PROJECT_NAME} PRIVATE
 	name-dialog.cpp
 	scene-notes-dock.cpp
 	layers-dock.cpp
+	scene-clipboard.cpp
 	audio-wrapper-source.c
 	file-updater.c
 	multi-canvas-source.c
@@ -89,6 +90,7 @@ target_sources(${PROJECT_NAME} PRIVATE
 	name-dialog.hpp
 	scene-notes-dock.hpp
 	layers-dock.hpp
+	scene-clipboard.hpp
 	audio-wrapper-source.h
 	obs-websocket-api.h
 	file-updater.h
