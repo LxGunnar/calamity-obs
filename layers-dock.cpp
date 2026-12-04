@@ -28,27 +28,23 @@ static const char *VERTICAL_CANVAS_NAME = "Calamity Vertical";
 static const int MAX_LAYERS = 10;
 static const int LAYER_BITRATE_KBPS = 15000;
 
-// O arquivo aceita 6 faixas de som: a 1 é o som do ar, sobram 5 para as cenas.
-static const int MAX_SCENE_AUDIO = 5;
+// O arquivo aceita 6 faixas de som: a 1 é o som do ar (tudo junto), sobram 5 para sons separados.
+static const int MAX_SOUND_TRACKS = 5;
 
 // ---------------------------------------------------------------------------
-// Som próprio de cada cena
+// Um som por faixa
 //
-// O OBS calcula o som de TODAS as fontes de áudio a cada "tique" (~21 ms), mesmo das que não
-// estão no ar. No fim de cada tique, o plugin passa pelas fontes de som de cada cena marcada
-// (microfone, jogo, vídeo...), lê o som que o OBS acabou de calcular para cada uma e soma
-// numa faixa só daquela cena. Nada é plugado na mesa de som do OBS: a transmissão não muda.
-//
-// Por que não ler o som "já misturado" da cena: desde o OBS 32, quando a mesma fonte aparece
-// em dois lugares, a cena deixa de misturá-la (para não dobrar o som). Ler fonte por fonte
-// evita esse corte.
+// O OBS calcula o som de TODAS as fontes de áudio a cada "tique" (~21 ms). No fim de cada
+// tique, o plugin lê o som que o OBS acabou de calcular para cada fonte marcada na lista
+// "Sons" (microfone, captura de janela, jogo...) e põe cada uma na sua própria faixa.
+// Nada é plugado na mesa de som do OBS: a transmissão não muda.
 
 struct LayerAudioCapture {
 	std::mutex mutex;
 	size_t channels = 2;
 	uint32_t sampleRate = 48000;
 	size_t layers = 0;
-	std::vector<obs_weak_source_t *> scenes;
+	std::vector<obs_weak_source_t *> scenes; // as fontes de som, uma por faixa
 	std::vector<std::string> names;
 
 	// Um bloco por tique, com o som de todas as cenas, já com o horário certo.
@@ -64,26 +60,12 @@ struct LayerAudioCapture {
 
 	// Diagnóstico para o log do OBS.
 	struct Stats {
-		uint64_t sources = 0, mixed = 0, skipped = 0;
+		uint64_t mixed = 0, skipped = 0;
 		float peak = 0.0f;
 	};
 	std::vector<Stats> stats;
 	uint64_t ticks = 0;
 };
-
-static void collect_audio_source(obs_source_t *, obs_source_t *child, void *param)
-{
-	auto list = static_cast<std::vector<obs_source_t *> *>(param);
-	if (obs_source_get_type(child) != OBS_SOURCE_TYPE_INPUT)
-		return;
-	if ((obs_source_get_output_flags(child) & OBS_SOURCE_AUDIO) == 0)
-		return;
-	if (std::find(list->begin(), list->end(), child) != list->end())
-		return; // a mesma fonte em dois lugares da cena entra uma vez só
-	obs_source_t *ref = obs_source_get_ref(child);
-	if (ref)
-		list->push_back(ref);
-}
 
 // Qual cálculo do OBS usar para a fonte: a faixa 1 se ela estiver marcada nela; senão a
 // primeira faixa marcada (ex.: um jogo que só vai na faixa 2). -1 = fonte sem faixa nenhuma.
@@ -111,51 +93,50 @@ static void main_audio_tick(void *param, size_t, struct audio_data *data)
 	std::lock_guard<std::mutex> lock(cap->mutex);
 	for (size_t i = 0; i < cap->layers; i++) {
 		auto &st = cap->stats[i];
-		obs_source_t *scene = obs_weak_source_get_source(cap->scenes[i]);
-		if (!scene)
+		obs_source_t *src = obs_weak_source_get_source(cap->scenes[i]);
+		if (!src) {
+			st.skipped++;
 			continue;
-
-		std::vector<obs_source_t *> sources;
-		obs_source_enum_active_tree(scene, collect_audio_source, &sources);
-		obs_source_release(scene);
-		st.sources = sources.size();
-
-		float *layer = chunk.data.data() + i * cap->channels * AUDIO_OUTPUT_FRAMES;
-		for (obs_source_t *src : sources) {
-			const uint64_t ts = obs_source_get_audio_timestamp(src);
-			const int mix = pick_mix(src);
-			if (mix < 0 || obs_source_removed(src) || obs_source_audio_pending(src) || !ts || ts < tick ||
-			    ts >= tickEnd) {
-				st.skipped++;
-				obs_source_release(src);
-				continue;
+		}
+		// Atenção ao relógio: ao terminar o tique, o OBS já adianta o horário de cada fonte para o
+		// fim do tique (tickEnd). Então "horário == fim do tique" quer dizer "tocou neste tique".
+		const uint64_t ts = obs_source_get_audio_timestamp(src);
+		const int mix = pick_mix(src);
+		const uint64_t tol = 50000; // 50 µs de folga para arredondamento
+		size_t start = 0;
+		bool ok = mix >= 0 && !obs_source_removed(src) && !obs_source_audio_pending(src) && ts;
+		if (ok) {
+			if (ts + tol >= tickEnd && ts <= tickEnd + tol) {
+				start = 0;
+			} else if (ts >= tick && ts < tickEnd) {
+				start = (size_t)util_mul_div64(ts - tick, cap->sampleRate, 1000000000ULL);
+				ok = start < AUDIO_OUTPUT_FRAMES;
+			} else {
+				ok = false;
 			}
-			// Mesma regra da mesa do OBS: se a fonte começa um pouco depois do tique, desloca.
-			const size_t start = (size_t)util_mul_div64(ts - tick, cap->sampleRate, 1000000000ULL);
-			if (start >= AUDIO_OUTPUT_FRAMES) {
-				st.skipped++;
-				obs_source_release(src);
-				continue;
-			}
-			struct obs_source_audio_mix m = {};
-			obs_source_get_audio_mix(src, &m);
-			for (size_t c = 0; c < cap->channels; c++) {
-				const float *in = m.output[mix].data[c];
-				if (!in)
-					continue;
-				float *out = layer + c * AUDIO_OUTPUT_FRAMES + start;
-				for (size_t f = 0; f < AUDIO_OUTPUT_FRAMES - start; f++) {
-					out[f] += in[f];
-				}
-			}
-			st.mixed++;
+		}
+		if (!ok) {
+			st.skipped++;
 			obs_source_release(src);
+			continue;
 		}
-		for (size_t k = 0; k < cap->channels * AUDIO_OUTPUT_FRAMES; k++) {
-			const float v = std::fabs(layer[k]);
-			if (v > st.peak)
-				st.peak = v;
+		struct obs_source_audio_mix m = {};
+		obs_source_get_audio_mix(src, &m);
+		float *layer = chunk.data.data() + i * cap->channels * AUDIO_OUTPUT_FRAMES;
+		for (size_t c = 0; c < cap->channels; c++) {
+			const float *in = m.output[mix].data[c];
+			if (!in)
+				continue;
+			float *out = layer + c * AUDIO_OUTPUT_FRAMES + start;
+			for (size_t f = 0; f < AUDIO_OUTPUT_FRAMES - start; f++) {
+				out[f] = in[f];
+				const float v = std::fabs(in[f]);
+				if (v > st.peak)
+					st.peak = v;
+			}
 		}
+		st.mixed++;
+		obs_source_release(src);
 	}
 
 	cap->queue.push_back(std::move(chunk));
@@ -169,9 +150,8 @@ static void main_audio_tick(void *param, size_t, struct audio_data *data)
 	if (cap->ticks == 250 || cap->ticks % 2800 == 0) {
 		for (size_t i = 0; i < cap->layers; i++) {
 			auto &st = cap->stats[i];
-			blog(LOG_INFO, "[Calamity OBS] som da cena '%s': fontes=%llu misturadas=%llu puladas=%llu pico=%.4f",
-			     cap->names[i].c_str(), (unsigned long long)st.sources, (unsigned long long)st.mixed,
-			     (unsigned long long)st.skipped, st.peak);
+			blog(LOG_INFO, "[Calamity OBS] faixa %zu = som '%s': lidos=%llu pulados=%llu pico=%.4f", i + 2,
+			     cap->names[i].c_str(), (unsigned long long)st.mixed, (unsigned long long)st.skipped, st.peak);
 			st = LayerAudioCapture::Stats();
 		}
 	}
@@ -228,8 +208,7 @@ LayersDock::LayersDock(QWidget *parent) : QFrame(parent)
 	layout->setContentsMargins(8, 8, 8, 8);
 	layout->setSpacing(6);
 
-	auto hint = new QLabel(QString::fromUtf8("Marque as camadas. Cada uma vira uma faixa de vídeo no mesmo arquivo. "
-						 "Som: faixa 1 = o que está no ar; as 5 primeiras cenas ganham faixa própria."),
+	auto hint = new QLabel(QString::fromUtf8("Imagens: cada camada marcada vira uma faixa de vídeo no mesmo arquivo."),
 			       this);
 	hint->setWordWrap(true);
 	layout->addWidget(hint);
@@ -237,6 +216,20 @@ LayersDock::LayersDock(QWidget *parent) : QFrame(parent)
 	list = new QListWidget(this);
 	layout->addWidget(list, 1);
 	connect(list, &QListWidget::itemChanged, this, [this](QListWidgetItem *) {
+		if (!loading) {
+			SaveSelection();
+		}
+	});
+
+	auto soundHint = new QLabel(QString::fromUtf8("Sons: a faixa 1 é sempre tudo junto (como no ar). "
+						      "Cada som marcado aqui sai também numa faixa só dele (até 5)."),
+				    this);
+	soundHint->setWordWrap(true);
+	layout->addWidget(soundHint);
+
+	soundList = new QListWidget(this);
+	layout->addWidget(soundList, 1);
+	connect(soundList, &QListWidget::itemChanged, this, [this](QListWidgetItem *) {
 		if (!loading) {
 			SaveSelection();
 			UpdateAudioHints();
@@ -260,12 +253,30 @@ LayersDock::LayersDock(QWidget *parent) : QFrame(parent)
 
 	LoadSelection();
 	obs_frontend_add_event_callback(OnFrontendEvent, this);
+	signal_handler_t *sh = obs_get_signal_handler();
+	signal_handler_connect(sh, "source_create", OnSourceSignal, this);
+	signal_handler_connect(sh, "source_destroy", OnSourceSignal, this);
+	signal_handler_connect(sh, "source_rename", OnSourceSignal, this);
 	RefreshList();
+}
+
+// Uma fonte foi criada, apagada ou renomeada: atualiza a lista de sons (uma vez só, na fila).
+void LayersDock::OnSourceSignal(void *data, calldata_t *)
+{
+	auto dock = static_cast<LayersDock *>(data);
+	if (dock->soundRefreshQueued.exchange(true)) {
+		return;
+	}
+	QMetaObject::invokeMethod(dock, "RefreshSoundList", Qt::QueuedConnection);
 }
 
 LayersDock::~LayersDock()
 {
 	obs_frontend_remove_event_callback(OnFrontendEvent, this);
+	signal_handler_t *sh = obs_get_signal_handler();
+	signal_handler_disconnect(sh, "source_create", OnSourceSignal, this);
+	signal_handler_disconnect(sh, "source_destroy", OnSourceSignal, this);
+	signal_handler_disconnect(sh, "source_rename", OnSourceSignal, this);
 	if (output) {
 		signal_handler_disconnect(obs_output_get_signal_handler(output), "stop", OutputStopSignal, this);
 		obs_output_force_stop(output);
@@ -315,6 +326,16 @@ void LayersDock::LoadSelection()
 		obs_data_release(item);
 	}
 	obs_data_array_release(arr);
+
+	selectedSounds.clear();
+	obs_data_array_t *sounds = obs_data_get_array(data, "sounds");
+	const size_t soundCount = obs_data_array_count(sounds);
+	for (size_t i = 0; i < soundCount; i++) {
+		obs_data_t *item = obs_data_array_item(sounds, i);
+		selectedSounds << QString::fromUtf8(obs_data_get_string(item, "name"));
+		obs_data_release(item);
+	}
+	obs_data_array_release(sounds);
 	obs_data_release(data);
 }
 
@@ -325,6 +346,15 @@ void LayersDock::SaveSelection()
 		auto item = list->item(i);
 		if (item->checkState() == Qt::Checked) {
 			selected << item->data(Qt::UserRole).toString();
+		}
+	}
+	if (soundList->count() > 0 || selectedSounds.isEmpty()) {
+		selectedSounds.clear();
+		for (int i = 0; i < soundList->count(); i++) {
+			auto item = soundList->item(i);
+			if (item->checkState() == Qt::Checked) {
+				selectedSounds << item->data(Qt::UserRole).toString();
+			}
 		}
 	}
 
@@ -347,6 +377,15 @@ void LayersDock::SaveSelection()
 	}
 	obs_data_set_array(data, "selected", arr);
 	obs_data_array_release(arr);
+	obs_data_array_t *sounds = obs_data_array_create();
+	for (const auto &name : selectedSounds) {
+		obs_data_t *item = obs_data_create();
+		obs_data_set_string(item, "name", name.toUtf8().constData());
+		obs_data_array_push_back(sounds, item);
+		obs_data_release(item);
+	}
+	obs_data_set_array(data, "sounds", sounds);
+	obs_data_array_release(sounds);
 	obs_data_save_json_safe(data, path, "tmp", "bak");
 	obs_data_release(data);
 	bfree(path);
@@ -385,26 +424,54 @@ void LayersDock::RefreshList()
 
 	list->setEnabled(output == nullptr);
 	loading = false;
+	RefreshSoundList();
+}
+
+// Lista "Sons": todas as fontes do OBS que têm som (microfone, desktop, jogo, janela, vídeo...).
+void LayersDock::RefreshSoundList()
+{
+	soundRefreshQueued = false;
+	loading = true;
+	soundList->clear();
+	obs_enum_sources(
+		[](void *param, obs_source_t *source) {
+			auto dock = static_cast<LayersDock *>(param);
+			if (obs_source_get_type(source) != OBS_SOURCE_TYPE_INPUT ||
+			    (obs_source_get_output_flags(source) & OBS_SOURCE_AUDIO) == 0) {
+				return true;
+			}
+			const char *name = obs_source_get_name(source);
+			if (!name || !*name) {
+				return true;
+			}
+			const QString qname = QString::fromUtf8(name);
+			auto item = new QListWidgetItem(qname, dock->soundList);
+			item->setData(Qt::UserRole, qname);
+			item->setData(Qt::UserRole + 1, qname);
+			item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+			item->setCheckState(dock->selectedSounds.contains(qname) ? Qt::Checked : Qt::Unchecked);
+			return true;
+		},
+		this);
+	soundList->setEnabled(output == nullptr);
+	loading = false;
 	UpdateAudioHints();
 }
 
-// Mostra ao lado de cada cena marcada em qual faixa de som ela vai sair.
+// Mostra ao lado de cada som marcado em qual faixa ele vai sair.
 void LayersDock::UpdateAudioHints()
 {
 	const bool wasLoading = loading;
 	loading = true;
 	int track = 2;
-	for (int i = 0; i < list->count(); i++) {
-		auto item = list->item(i);
-		const QString id = item->data(Qt::UserRole).toString();
+	for (int i = 0; i < soundList->count(); i++) {
+		auto item = soundList->item(i);
 		QString text = item->data(Qt::UserRole + 1).toString();
-		if (id == QString::fromUtf8(ID_PROGRAM)) {
-			text += QString::fromUtf8("  ·  som na faixa 1");
-		} else if (id != QString::fromUtf8(ID_VERTICAL) && item->checkState() == Qt::Checked) {
-			if (track <= MAX_SCENE_AUDIO + 1) {
-				text += QString::fromUtf8("  ·  som na faixa %1").arg(track);
+		if (item->checkState() == Qt::Checked) {
+			if (track <= MAX_SOUND_TRACKS + 1) {
+				text += QString::fromUtf8("  ·  faixa %1").arg(track);
 			} else {
-				text += QString::fromUtf8("  ·  sem som próprio (máx. 5)");
+				text += QString::fromUtf8("  ·  sem faixa (máx. 5)");
 			}
 			track++;
 		}
@@ -497,7 +564,6 @@ bool LayersDock::Start()
 	}
 
 	std::vector<obs_encoder_t *> encoders;
-	std::vector<obs_source_t *> audioScenes; // cenas que ganham faixa de som própria (sem referência extra)
 	int index = 0;
 	// Respeita a ordem da lista: a primeira camada marcada vira a faixa 1.
 	for (int row = 0; row < list->count(); row++) {
@@ -534,10 +600,6 @@ bool LayersDock::Start()
 			}
 			views.push_back(view);
 			viewSources.push_back(scene);
-			if ((int)audioScenes.size() < MAX_SCENE_AUDIO) {
-				audioScenes.push_back(scene);
-				audioTrackNames << id;
-			}
 		}
 
 		if (!video) {
@@ -566,10 +628,29 @@ bool LayersDock::Start()
 		obs_encoder_set_audio(audio, obs_get_audio());
 	}
 
-	// Som próprio das cenas: uma faixa (2 a 6) por cena, vinda da nossa mesa de som.
+	// Sons separados: uma faixa (2 a 6) por som marcado, vinda da nossa mesa de som.
+	std::vector<obs_source_t *> sounds;
+	for (int row = 0; row < soundList->count() && (int)sounds.size() < MAX_SOUND_TRACKS; row++) {
+		auto item = soundList->item(row);
+		if (item->checkState() != Qt::Checked) {
+			continue;
+		}
+		const QString name = item->data(Qt::UserRole).toString();
+		obs_source_t *src = obs_get_source_by_name(name.toUtf8().constData());
+		if (!src) {
+			blog(LOG_WARNING, "[Calamity OBS] som '%s' não encontrado, faixa ignorada", name.toUtf8().constData());
+			continue;
+		}
+		sounds.push_back(src);
+		audioTrackNames << name;
+	}
 	std::vector<obs_encoder_t *> sceneAudioEncoders;
-	if (!audioScenes.empty() && StartSceneAudio(audioScenes)) {
-		for (size_t i = 0; i < audioScenes.size(); i++) {
+	const bool soundsStarted = !sounds.empty() && StartSceneAudio(sounds);
+	for (auto src : sounds) {
+		obs_source_release(src);
+	}
+	if (soundsStarted) {
+		for (size_t i = 0; i < (size_t)audioTrackNames.size(); i++) {
 			obs_data_t *s = obs_data_create();
 			obs_data_set_int(s, "bitrate", 192);
 			QString name = QString::fromUtf8("Calamity Camadas Som %1").arg((int)i + 2);
@@ -638,6 +719,7 @@ bool LayersDock::Start()
 	recordingTime.start();
 	tickTimer.start();
 	list->setEnabled(false);
+	soundList->setEnabled(false);
 	statusLabel->setText(QString::fromUtf8("Gravando %1 camada(s)…").arg((int)encoders.size()) + AudioSummary(audioTrackNames));
 	return true;
 }
@@ -672,6 +754,7 @@ void LayersDock::OutputStopped(int code, QString error)
 	recordButton->setChecked(false);
 	recordButton->setText(QString::fromUtf8("Gravar camadas"));
 	list->setEnabled(true);
+	soundList->setEnabled(true);
 
 	if (code == OBS_OUTPUT_SUCCESS) {
 		statusLabel->setText(QString::fromUtf8("Salvo em: ") + QDir::toNativeSeparators(currentFile) +
